@@ -1,4 +1,3 @@
-// src/db/schema.ts
 var SCHEMA = [
   `CREATE TABLE IF NOT EXISTS players (
     id INTEGER PRIMARY KEY,
