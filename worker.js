@@ -13,7 +13,8 @@ var SCHEMA = [
     last_daily INTEGER NOT NULL DEFAULT 0,
     state TEXT,
     notify INTEGER NOT NULL DEFAULT 1,
-    power INTEGER NOT NULL DEFAULT 0
+    power INTEGER NOT NULL DEFAULT 0,
+    paused_at INTEGER NOT NULL DEFAULT 0
   )`,
   `CREATE INDEX IF NOT EXISTS idx_players_power ON players(power)`,
   `CREATE TABLE IF NOT EXISTS resources (
@@ -65,7 +66,8 @@ var SCHEMA = [
     def_power REAL NOT NULL,
     loot TEXT NOT NULL,
     a_loss TEXT NOT NULL,
-    d_loss TEXT NOT NULL
+    d_loss TEXT NOT NULL,
+    log TEXT
   )`,
   `CREATE INDEX IF NOT EXISTS idx_battles_att ON battles(attacker_id)`,
   `CREATE INDEX IF NOT EXISTS idx_battles_def ON battles(defender_id)`,
@@ -84,7 +86,32 @@ var SCHEMA = [
   `CREATE TABLE IF NOT EXISTS settings (
     key TEXT PRIMARY KEY,
     value REAL NOT NULL
-  )`
+  )`,
+  `CREATE TABLE IF NOT EXISTS group_members (
+    chat_id INTEGER NOT NULL,
+    player_id INTEGER NOT NULL,
+    seen_at INTEGER NOT NULL,
+    PRIMARY KEY (chat_id, player_id)
+  )`,
+  `CREATE TABLE IF NOT EXISTS wars (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    mode TEXT NOT NULL,
+    status TEXT NOT NULL,
+    chat_id INTEGER NOT NULL,
+    msg_id INTEGER NOT NULL DEFAULT 0,
+    attacker_id INTEGER NOT NULL,
+    defender_id INTEGER NOT NULL,
+    round INTEGER NOT NULL DEFAULT 1,
+    a_pick TEXT,
+    d_pick TEXT,
+    deadline INTEGER NOT NULL,
+    created_at INTEGER NOT NULL,
+    rev INTEGER NOT NULL DEFAULT 0,
+    data TEXT NOT NULL
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_wars_status ON wars(status, deadline)`,
+  `CREATE INDEX IF NOT EXISTS idx_wars_att ON wars(attacker_id)`,
+  `CREATE INDEX IF NOT EXISTS idx_wars_def ON wars(defender_id)`
 ];
 
 // src/errors.ts
@@ -162,7 +189,8 @@ var DEFAULT_CFG = {
   attack_energy: 40,
   daily_gold: 500,
   daily_cooldown_hours: 20,
-  min_target_ratio: 0.25
+  min_target_ratio: 0.25,
+  round_seconds: 60
 };
 var CFG_META = {
   prod_mult: { name: "ضریب تولید منابع", min: 0.1, max: 20 },
@@ -176,7 +204,8 @@ var CFG_META = {
   attack_energy: { name: "انرژی لازم برای حمله", min: 0, max: 1e5 },
   daily_gold: { name: "پاداش روزانه (طلا)", min: 0, max: 1e6 },
   daily_cooldown_hours: { name: "فاصله پاداش روزانه (ساعت)", min: 1, max: 168 },
-  min_target_ratio: { name: "حداقل نسبت قدرت هدف به مهاجم", min: 0, max: 1 }
+  min_target_ratio: { name: "حداقل نسبت قدرت هدف به مهاجم", min: 0, max: 1 },
+  round_seconds: { name: "مهلت انتخاب تاکتیک هر مرحله نبرد (ثانیه)", min: 15, max: 600 }
 };
 var cache = null;
 async function getCfg(db, nowMs) {
@@ -470,6 +499,12 @@ function tick(st, now) {
   let t = st.p.last_tick;
   if (now < t)
     now = t;
+  if (st.p.paused_at > 0) {
+    if (now > t)
+      st.res.gold = addCapped(st.res.gold, rates(st).gold * (now - t) / 3600, storageCap(st));
+    st.p.last_tick = now;
+    return finished;
+  }
   const due = st.q.filter((x) => x.finish_at <= now).sort((a, b) => a.finish_at - b.finish_at);
   for (const ev of due) {
     const at = Math.max(t, ev.finish_at);
@@ -775,7 +810,7 @@ async function loadState(ctx, id) {
   st.p.power = computePower(st);
   return st;
 }
-async function commit(ctx, st, extra = []) {
+function persistStmts(ctx, st) {
   const db = ctx.db;
   st.p.power = computePower(st);
   const stmts = [
@@ -790,9 +825,11 @@ async function commit(ctx, st, extra = []) {
     }
     stmts.push(db.prepare("DELETE FROM queue WHERE id = ?").bind(ev.id));
   }
-  const results = await db.batch([...stmts, ...extra]);
   st.finished = [];
-  return results;
+  return stmts;
+}
+async function commit(ctx, st, extra = []) {
+  return await ctx.db.batch([...persistStmts(ctx, st), ...extra]);
 }
 async function tryLock(ctx, id) {
   const nowMs = Date.now();
@@ -843,8 +880,8 @@ async function tg(env, method, body) {
     return { ok: false, description: String(e) };
   }
 }
-async function sendScreen(env, chatId, scr) {
-  await tg(env, "sendMessage", { chat_id: chatId, text: scr.text, reply_markup: { inline_keyboard: scr.kb } });
+async function sendScreen(env, chatId, scr, extra) {
+  return await tg(env, "sendMessage", { chat_id: chatId, text: scr.text, reply_markup: { inline_keyboard: scr.kb }, ...extra || {} });
 }
 async function showScreen(env, chatId, messageId, scr) {
   if (messageId) {
@@ -859,11 +896,11 @@ async function showScreen(env, chatId, messageId, scr) {
   }
   await sendScreen(env, chatId, scr);
 }
-async function answerCb(env, id, text) {
-  await tg(env, "answerCallbackQuery", { callback_query_id: id, text: text || undefined, show_alert: !!text });
+async function answerCb(env, id, text, popup = true) {
+  await tg(env, "answerCallbackQuery", { callback_query_id: id, text: text || undefined, show_alert: !!text && popup });
 }
-async function sendText(env, chatId, text) {
-  await tg(env, "sendMessage", { chat_id: chatId, text });
+async function sendText(env, chatId, text, extra) {
+  await tg(env, "sendMessage", { chat_id: chatId, text, ...extra || {} });
 }
 
 // src/modules/scheduler.ts
@@ -871,7 +908,7 @@ async function runScheduled(env) {
   const now = Math.floor(Date.now() / 1000);
   const ctx = { env, db: env.DB, now };
   try {
-    const due = await env.DB.prepare("SELECT DISTINCT player_id FROM queue WHERE finish_at <= ? LIMIT 6").bind(now).all();
+    const due = await env.DB.prepare("SELECT DISTINCT q.player_id AS player_id FROM queue q JOIN players p ON p.id = q.player_id WHERE q.finish_at <= ? AND p.paused_at = 0 LIMIT 6").bind(now).all();
     for (const row of due.results) {
       const id = row.player_id;
       if (!await tryLock(ctx, id))
@@ -893,11 +930,13 @@ async function runScheduled(env) {
         await unlock(ctx, id);
       }
     }
+    await runWars(ctx);
     if (new Date(now * 1000).getUTCMinutes() === 0) {
       await env.DB.batch([
         env.DB.prepare("DELETE FROM action_log WHERE at < ?").bind(now - 14 * 86400),
         env.DB.prepare("DELETE FROM error_log WHERE at < ?").bind(now - 7 * 86400),
-        env.DB.prepare("DELETE FROM battles WHERE at < ?").bind(now - 60 * 86400)
+        env.DB.prepare("DELETE FROM battles WHERE at < ?").bind(now - 60 * 86400),
+        env.DB.prepare("DELETE FROM wars WHERE status = 'done' AND created_at < ?").bind(now - 3 * 86400)
       ]);
     }
   } catch (e) {
@@ -983,12 +1022,14 @@ async function screenAdminUser(ctx, id) {
     LINE,
     ...RES_KEYS.map((k) => `${RES[k].emoji} ${RES[k].name}: ${num(t.res[k])}`),
     LINE,
-    t.p.banned ? `\uD83D\uDEAB مسدود — دلیل: ${t.p.ban_reason || "-"}` : "✅ فعال"
+    t.p.banned ? `\uD83D\uDEAB مسدود — دلیل: ${t.p.ban_reason || "-"}` : "✅ فعال",
+    t.p.paused_at ? "⏸ مکث (توسط مدیریت)" : "▶️ در جریان"
   ];
   return {
     text: lines.join(`
 `),
     kb: [
+      [t.p.paused_at ? btn("▶️ ادامه فعالیت کاربر", `ad:pr:${id}`, "success") : btn("⏸ مکث کاربر", `ad:pz:${id}`, "danger"), btn("🔄 ریست پلیر", `ad:rz:${id}`, "danger")],
       [t.p.banned ? btn("✅ رفع مسدودی", `ad:ub:${id}`) : btn("\uD83D\uDEAB مسدود کردن", `ad:b:${id}`)],
       [btn("\uD83D\uDCB0 مدیریت منابع", `ad:rm:${id}`)],
       [btn("\uD83D\uDD04 به‌روزرسانی", `ad:u:${id}`), btn("\uD83D\uDC65 فهرست", "ad:p:0")],
@@ -1075,13 +1116,96 @@ async function resetCfg(ctx, admin) {
   invalidateCfg();
 }
 
+async function pauseUser(ctx, admin, id) {
+  if (!await tryLock(ctx, id))
+    return "⏳ بازیکن مشغول است؛ چند ثانیه بعد دوباره تلاش کن.";
+  try {
+    const t = await loadState(ctx, id);
+    if (!t)
+      return "بازیکن پیدا نشد.";
+    if (t.p.paused_at)
+      return "این بازیکن از قبل متوقف است.";
+    t.p.paused_at = ctx.now;
+    await commit(ctx, t, [
+      ctx.db.prepare("UPDATE players SET paused_at = ?, state = NULL WHERE id = ?").bind(ctx.now, id),
+      ctx.db.prepare("UPDATE wars SET status = 'done', rev = rev + 1 WHERE status IN ('invite','active') AND (attacker_id = ? OR defender_id = ?)").bind(id, id),
+      logStmt(ctx.db, ctx.now, admin.p.id, "admin_pause", String(id))
+    ]);
+    return "⏸ همه‌چیز این بازیکن متوقف شد (به‌جز طلا).";
+  } finally {
+    await unlock(ctx, id);
+  }
+}
+async function resumeUser(ctx, admin, id) {
+  if (!await tryLock(ctx, id))
+    return "⏳ بازیکن مشغول است؛ چند ثانیه بعد دوباره تلاش کن.";
+  try {
+    const t = await loadState(ctx, id);
+    if (!t)
+      return "بازیکن پیدا نشد.";
+    if (!t.p.paused_at)
+      return "این بازیکن متوقف نیست.";
+    const shift = Math.max(0, ctx.now - t.p.paused_at);
+    t.p.paused_at = 0;
+    await commit(ctx, t, [
+      ctx.db.prepare("UPDATE players SET paused_at = 0, last_tick = ? WHERE id = ?").bind(ctx.now, id),
+      ctx.db.prepare("UPDATE queue SET finish_at = finish_at + ? WHERE player_id = ?").bind(shift, id),
+      logStmt(ctx.db, ctx.now, admin.p.id, "admin_resume", String(id))
+    ]);
+    return "▶️ فعالیت بازیکن ادامه یافت (زمان صف‌ها جبران شد).";
+  } finally {
+    await unlock(ctx, id);
+  }
+}
+async function resetUser(ctx, admin, id) {
+  if (!await tryLock(ctx, id))
+    return "⏳ بازیکن مشغول است؛ چند ثانیه بعد دوباره تلاش کن.";
+  try {
+    const t = await loadState(ctx, id);
+    if (!t)
+      return "بازیکن پیدا نشد.";
+    const db = ctx.db;
+    t.finished = [];
+    t.b = { ...START_BUILDINGS };
+    t.u = {};
+    t.t = {};
+    t.q = [];
+    for (const k of RES_KEYS)
+      if (k !== "gold")
+        t.res[k] = START_RES[k];
+    t.p.last_tick = ctx.now;
+    const cfg = t.cfg;
+    const stmts = [
+      db.prepare("DELETE FROM buildings WHERE player_id = ?").bind(id),
+      db.prepare("DELETE FROM units WHERE player_id = ?").bind(id),
+      db.prepare("DELETE FROM techs WHERE player_id = ?").bind(id),
+      db.prepare("DELETE FROM queue WHERE player_id = ?").bind(id)
+    ];
+    for (const [k, lv] of Object.entries(START_BUILDINGS))
+      stmts.push(db.prepare("INSERT INTO buildings (player_id, key, level) VALUES (?, ?, ?)").bind(id, k, lv));
+    stmts.push(db.prepare("UPDATE players SET paused_at = 0, state = NULL, last_attack_at = 0, protected_until = ? WHERE id = ?").bind(ctx.now + Math.round(cfg.protect_hours * 3600), id), db.prepare("UPDATE wars SET status = 'done', rev = rev + 1 WHERE status IN ('invite','active','final') AND (attacker_id = ? OR defender_id = ?)").bind(id, id), logStmt(db, ctx.now, admin.p.id, "admin_reset", String(id)));
+    await commit(ctx, t, stmts);
+    return "🔄 بازیکن ریست شد (طلا حفظ شد).";
+  } finally {
+    await unlock(ctx, id);
+  }
+}
+function screenAdminResetConfirm(id) {
+  return {
+    text: ["🔄 ریست پلیر", LINE, "ساختمان‌ها، نیروها، فناوری‌ها، صف‌ها و بقیه منابع به حالت شروع برمی‌گردند.", "💰 طلا دست‌نخورده می‌ماند.", "این کار قابل بازگشت نیست. مطمئنی؟"].join("\n"),
+    kb: [[btn("✅ بله، ریست کن", `ad:ry:${id}`, "danger")], [btn("↩️ انصراف", `ad:u:${id}`)]]
+  };
+}
+
 // src/modules/battle.ts
 var LOOT_KEYS = ["gold", "oil", "iron", "steel"];
 var ATTACKER_GROUPS = new Set(["air", "inf", "tank"]);
 function checkAttack(att, target, now) {
   if (att.p.id === target.p.id)
     return "نمی‌توانی به خودت حمله کنی.";
-  if (target.p.banned)
+  if (att.p.paused_at)
+    return PAUSED_MSG;
+  if (target.p.banned || target.p.paused_at)
     return "این بازیکن در دسترس نیست.";
   if (target.p.protected_until > now)
     return `\uD83D\uDEE1 این بازیکن ${dur(target.p.protected_until - now)} دیگر تحت محافظت است.`;
@@ -1113,102 +1237,6 @@ function applyLoss(st, pct, rnd, groups) {
   }
   return out;
 }
-async function doAttack(ctx, att, targetId) {
-  if (targetId === att.p.id)
-    return { alert: "نمی‌توانی به خودت حمله کنی." };
-  if (!await tryLock(ctx, targetId))
-    return { alert: "⏳ هدف هم‌اکنون مشغول است. چند ثانیه بعد دوباره تلاش کن." };
-  try {
-    const def = await loadState(ctx, targetId);
-    if (!def)
-      return { alert: "این بازیکن پیدا نشد." };
-    const err = checkAttack(att, def, ctx.now);
-    if (err)
-      return { alert: err };
-    const rnd = Math.random;
-    const aS = armyStats(att);
-    const dS = armyStats(def);
-    const aPow = aS.atk * (aS.shortage ? 0.75 : 1);
-    const dPow = dS.def * (dS.shortage ? 0.85 : 1);
-    const a = aPow * (0.9 + rnd() * 0.2);
-    const d = dPow * (0.9 + rnd() * 0.2);
-    const attackerWins = a > d;
-    const close = Math.min(a, d) / Math.max(a, d, 0.000000001);
-    const winLoss = 0.03 + 0.1 * close;
-    const loseLoss = 0.12 + 0.13 * (1 - close);
-    const aPct = (attackerWins ? winLoss : loseLoss) * (1 - aS.lossReduction);
-    const dPct = (attackerWins ? loseLoss : winLoss) * (1 - dS.lossReduction);
-    const aLoss = applyLoss(att, aPct, rnd, ATTACKER_GROUPS);
-    const dLoss = applyLoss(def, dPct, rnd, null);
-    att.res.energy = Math.max(0, att.res.energy - att.cfg.attack_energy);
-    const loot = {};
-    if (attackerWins) {
-      const cap = storageCap(att);
-      for (const k of LOOT_KEYS) {
-        const want = Math.floor(def.res[k] * att.cfg.loot_pct);
-        const room = Math.max(0, Math.floor(cap - att.res[k]));
-        const got = Math.min(want, room);
-        if (got > 0) {
-          loot[k] = got;
-          def.res[k] -= got;
-          att.res[k] += got;
-        }
-      }
-    }
-    att.p.last_attack_at = ctx.now;
-    att.p.protected_until = 0;
-    if (attackerWins)
-      def.p.protected_until = Math.max(def.p.protected_until, ctx.now + Math.round(att.cfg.shield_seconds));
-    const db = ctx.db;
-    const unitStmts = (st, keys) => keys.map((k) => db.prepare("INSERT INTO units (player_id, key, qty) VALUES (?, ?, ?) ON CONFLICT(player_id, key) DO UPDATE SET qty = excluded.qty").bind(st.p.id, k, st.u[k]));
-    def.p.power = computePower(def);
-    const defStmts = [
-      db.prepare("UPDATE resources SET gold = ?, oil = ?, iron = ?, steel = ?, energy = ?, tech = ? WHERE player_id = ?").bind(...RES_KEYS.map((k) => def.res[k]), def.p.id),
-      db.prepare("UPDATE players SET last_tick = ?, power = ?, protected_until = ? WHERE id = ?").bind(def.p.last_tick, def.p.power, def.p.protected_until, def.p.id),
-      ...unitStmts(def, Object.keys(dLoss))
-    ];
-    for (const ev of def.finished) {
-      defStmts.push(ev.kind === "b" ? db.prepare("INSERT INTO buildings (player_id, key, level) VALUES (?, ?, ?) ON CONFLICT(player_id, key) DO UPDATE SET level = excluded.level").bind(def.p.id, ev.key, ev.to_level) : db.prepare("INSERT INTO techs (player_id, key, level) VALUES (?, ?, ?) ON CONFLICT(player_id, key) DO UPDATE SET level = excluded.level").bind(def.p.id, ev.key, ev.to_level), db.prepare("DELETE FROM queue WHERE id = ?").bind(ev.id));
-    }
-    const battleIns = db.prepare("INSERT INTO battles (at, attacker_id, defender_id, attacker_name, defender_name, winner, atk_power, def_power, loot, a_loss, d_loss) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)").bind(ctx.now, att.p.id, def.p.id, att.p.empire_name, def.p.empire_name, attackerWins ? 1 : 0, Math.round(a), Math.round(d), JSON.stringify(loot), JSON.stringify(aLoss), JSON.stringify(dLoss));
-    const results = await commit(ctx, att, [
-      ...defStmts,
-      ...unitStmts(att, Object.keys(aLoss)),
-      db.prepare("UPDATE players SET last_attack_at = ?, protected_until = 0 WHERE id = ?").bind(ctx.now, att.p.id),
-      battleIns,
-      logStmt(db, ctx.now, att.p.id, "attack", `${def.p.id} win=${attackerWins ? 1 : 0}`)
-    ]);
-    def.finished = [];
-    const battleId = Number(results[results.length - 2]?.meta?.last_row_id ?? 0);
-    const row = {
-      id: battleId,
-      at: ctx.now,
-      attacker_id: att.p.id,
-      defender_id: def.p.id,
-      attacker_name: att.p.empire_name,
-      defender_name: def.p.empire_name,
-      winner: attackerWins ? 1 : 0,
-      atk_power: Math.round(a),
-      def_power: Math.round(d),
-      loot: JSON.stringify(loot),
-      a_loss: JSON.stringify(aLoss),
-      d_loss: JSON.stringify(dLoss)
-    };
-    if (def.p.notify && !def.p.banned) {
-      try {
-        await sendScreen(ctx.env, def.p.id, {
-          text: `\uD83D\uDEA8 به امپراتوری شما حمله شد!
-مهاجم: ${clip(att.p.empire_name, 22)}
-نتیجه: ${attackerWins ? "❌ شکست خوردید" : "\uD83C\uDFC6 دفاع موفق بود"}`,
-          kb: [[btn("\uD83D\uDCDC مشاهده گزارش", `rp:${row.id}`)]]
-        });
-      } catch {}
-    }
-    return { screen: reportScreen(row, att.p.id, "bt") };
-  } finally {
-    await unlock(ctx, targetId);
-  }
-}
 function lossText(json) {
   const o = JSON.parse(json);
   const parts = Object.entries(o).map(([k, q]) => `${U[k]?.emoji ?? ""} ${U[k]?.name ?? k} ×${fa(q)}`);
@@ -1220,24 +1248,24 @@ function lootText(json) {
   return parts.length ? parts.join(" ") : "هیچ";
 }
 function reportScreen(b, viewer, backTo) {
+  const neutral = viewer === null || viewer === undefined;
   const isAtt = viewer === b.attacker_id;
   const won = isAtt ? b.winner === 1 : b.winner === 0;
   const lines = [
     H(`گزارش نبرد #${b.id}`),
     timeFa(b.at),
     LINE,
-    won ? "🏆 نتیجه : پیروزی شما" : "💥 نتیجه : شکست شما",
+    neutral ? `🏆 برنده : ${clip(b.winner === 1 ? b.attacker_name : b.defender_name, 22)}` : won ? "🏆 نتیجه : پیروزی شما" : "💥 نتیجه : شکست شما",
     LINE,
-    `⚔️ مهاجم : ${clip(b.attacker_name, 22)}${isAtt ? " (شما)" : ""}`,
-    `🛡 مدافع : ${clip(b.defender_name, 22)}${!isAtt ? " (شما)" : ""}`,
-    `🔥 قدرت حمله : ${num(b.atk_power)}`,
-    `🛡 قدرت دفاع : ${num(b.def_power)}`,
-    LINE,
-    `☠️ تلفات مهاجم : ${lossText(b.a_loss)}`,
-    `☠️ تلفات مدافع : ${lossText(b.d_loss)}`,
-    `🎁 غنیمت : ${lootText(b.loot)}`
+    `⚔️ مهاجم : ${clip(b.attacker_name, 22)}${!neutral && isAtt ? " (شما)" : ""}`,
+    `🛡 مدافع : ${clip(b.defender_name, 22)}${!neutral && !isAtt ? " (شما)" : ""}`,
+    `🔥 مجموع قدرت حمله : ${num(b.atk_power)}`,
+    `🛡 مجموع قدرت دفاع : ${num(b.def_power)}`
   ];
-  return { text: lines.join("\n"), kb: [navRow(backTo)] };
+  if (b.log)
+    lines.push(LINE, b.log);
+  lines.push(LINE, `☠️ تلفات مهاجم : ${lossText(b.a_loss)}`, `☠️ تلفات مدافع : ${lossText(b.d_loss)}`, `🎁 غنیمت : ${lootText(b.loot)}`);
+  return { text: lines.join("\n"), kb: backTo ? [navRow(backTo)] : [] };
 }
 async function screenBattles(ctx, st) {
   const rows = await ctx.db.prepare("SELECT * FROM battles WHERE attacker_id = ?1 OR defender_id = ?1 ORDER BY id DESC LIMIT 8").bind(st.p.id).all();
@@ -1275,11 +1303,581 @@ function screenAttackConfirm(att, t) {
     `🎯 قدرت کلی هدف : ${num(t.power)}`,
     `⚡ هزینه انرژی : ${num(att.cfg.attack_energy)} (موجودی: ${num(att.res.energy)})`,
     LINE,
-    "◆ نتیجه با ضریب تصادفی کوچک تعیین می‌شود.",
+    "◆ نبرد ۳ مرحله‌ای است؛ در هر مرحله تاکتیک انتخاب می‌کنی (هوایی/زرهی/پیاده).",
+    "◆ رویدادهای میدان، شناسایی، یورش و عقب‌نشینی در دست توست.",
     "◆ هر دو طرف مقداری از ارتش را از دست می‌دهند.",
     "◆ با حمله، محافظت تازه‌واردی شما پایان می‌یابد."
   ];
   return { text: lines.join("\n"), kb: [[btn("⚔️ شروع حمله", `ay:${t.id}`, "danger")], [btn("↩️ بازگشت", `pf:${t.id}`)]] };
+}
+
+// src/modules/war.ts  (interactive war system)
+var PAUSED_MSG = "⏸ حساب شما توسط مدیریت متوقف شده است.";
+var TACTICS = {
+  air: { name: "حمله هوایی", emoji: "✈️", beats: "tank" },
+  tank: { name: "یورش زرهی", emoji: "🚜", beats: "inf" },
+  inf: { name: "نفوذ پیاده", emoji: "🪖", beats: "air" }
+};
+var TK = ["air", "tank", "inf"];
+var TCODE = { a: "air", t: "tank", i: "inf" };
+var EVENTS = {
+  clear: { name: "آسمان صاف", emoji: "☀️", mod: { air: 1.25 }, txt: "✈️ +25%" },
+  storm: { name: "طوفان", emoji: "🌪", mod: { air: 0.7 }, txt: "✈️ −30%" },
+  mud: { name: "گل‌ولای", emoji: "🌧", mod: { tank: 0.7 }, txt: "🚜 −30%" },
+  plain: { name: "دشت باز", emoji: "🏜", mod: { tank: 1.25 }, txt: "🚜 +25%" },
+  city: { name: "نبرد شهری", emoji: "🏙", mod: { inf: 1.3, tank: 0.9 }, txt: "🪖 +30% | 🚜 −10%" },
+  night: { name: "حمله شبانه", emoji: "🌙", mod: { inf: 1.2, air: 0.85 }, txt: "🪖 +20% | ✈️ −15%" },
+  calm: { name: "میدان آرام", emoji: "🌫", mod: {}, txt: "بدون تغییر" }
+};
+var EVKEYS = Object.keys(EVENTS);
+var textScreen = (text) => ({ text, kb: [] });
+var shareOf = (g, k) => {
+  const t = g.air + g.tank + g.inf;
+  return t > 0 ? g[k] / t : 1 / 3;
+};
+var round1 = (g) => ({ air: Math.round(g.air * 10) / 10, tank: Math.round(g.tank * 10) / 10, inf: Math.round(g.inf * 10) / 10 });
+function sideProfile(st) {
+  const a = { air: 0, tank: 0, inf: 0 };
+  const d = { air: 0, tank: 0, inf: 0 };
+  for (const [k, q] of Object.entries(st.u)) {
+    const u = U[k];
+    if (!u || q <= 0 || u.group === "sup")
+      continue;
+    const m = techMult(st, u.group);
+    if (u.group === "def") {
+      d.air += q * u.def * m;
+      continue;
+    }
+    a[u.group] += q * u.atk * m;
+    d[u.group] += q * u.def * m;
+  }
+  const s = armyStats(st);
+  const rawA = a.air + a.tank + a.inf;
+  const scale = rawA > 0 ? s.atk / rawA : 0;
+  const atk = { air: a.air * scale, tank: a.tank * scale, inf: a.inf * scale };
+  const def = {
+    air: d.air * (1 + s.defBonus) + s.baseDef / 3,
+    tank: d.tank * (1 + s.defBonus) + s.baseDef / 3,
+    inf: d.inf * (1 + s.defBonus) + s.baseDef / 3
+  };
+  return { name: st.p.empire_name, atk, def, atkTotal: s.atk * (s.shortage ? 0.75 : 1), defTotal: s.def * (s.shortage ? 0.85 : 1), recon: unitQty(st, "s3") > 0 };
+}
+function newWarData(att, def) {
+  const A = sideProfile(att);
+  const D = sideProfile(def);
+  return {
+    A: { n: A.name, g: round1(A.atk), t: Math.round(A.atkTotal * 10) / 10, r: A.recon },
+    D: { n: D.name, g: round1(D.def), t: Math.round(D.defTotal * 10) / 10, r: D.recon },
+    rd: [],
+    aw: 0,
+    dw: 0,
+    as: 0,
+    ds: 0,
+    ev: "",
+    ai: "",
+    hint: {},
+    sg: { a: 0, d: 0 },
+    rc: { a: 0, d: 0 },
+    ff: ""
+  };
+}
+function aiPick(g, lastAtk) {
+  const w = {};
+  for (const k of TK)
+    w[k] = 0.25 + shareOf(g, k);
+  if (lastAtk) {
+    const counter = TK.find((k) => TACTICS[k].beats === lastAtk);
+    if (counter)
+      w[counter] += 0.5;
+  }
+  let r = Math.random() * (w.air + w.tank + w.inf);
+  for (const k of TK) {
+    r -= w[k];
+    if (r <= 0)
+      return k;
+  }
+  return "inf";
+}
+function autoAtkPick(g) {
+  if (Math.random() < 0.3)
+    return TK[Math.floor(Math.random() * 3)];
+  return TK.reduce((b, k) => g[k] > g[b] ? k : b, "air");
+}
+function newRound(d, mode) {
+  d.ev = EVKEYS[Math.floor(Math.random() * EVKEYS.length)];
+  d.hint = {};
+  const last = d.rd.length ? d.rd[d.rd.length - 1].a : null;
+  d.ai = mode === "pve" ? aiPick(d.D.g, last) : "";
+}
+function rpsFactors(x, y) {
+  if (TACTICS[x].beats === y)
+    return [1.3, 0.85];
+  if (TACTICS[y].beats === x)
+    return [0.85, 1.3];
+  return [1, 1];
+}
+function roundPower(total, g, pick, mod, rps, surge, tired) {
+  const f = (0.8 + 0.6 * shareOf(g, pick)) * (mod[pick] || 1) * rps * (surge ? 1.3 : 1) * (tired ? 0.8 : 1);
+  return total / 3 * f * (0.92 + Math.random() * 0.16);
+}
+function warResolve(d, aPick, dPick) {
+  const n = d.rd.length + 1;
+  const ev = EVENTS[d.ev] || EVENTS.calm;
+  const [ra, rd] = rpsFactors(aPick, dPick);
+  const sa = d.sg.a === n;
+  const sd = d.sg.d === n;
+  const ta = d.sg.a > 0 && d.sg.a === n - 1;
+  const td = d.sg.d > 0 && d.sg.d === n - 1;
+  const av = roundPower(d.A.t, d.A.g, aPick, ev.mod, ra, sa, ta);
+  const dv = roundPower(d.D.t, d.D.g, dPick, ev.mod, rd, sd, td);
+  const w = av > dv ? "a" : "d";
+  d.rd.push({ e: d.ev, a: aPick, d: dPick, av: Math.round(av), dv: Math.round(dv), w, sa, sd });
+  if (w === "a")
+    d.aw++;
+  else
+    d.dw++;
+  d.as += av;
+  d.ds += dv;
+}
+var warOver = (d) => d.aw >= 2 || d.dw >= 2 || d.rd.length >= 3;
+function roundLine(r, i) {
+  const ev = EVENTS[r.e];
+  return `${i + 1}) ${ev ? ev.emoji : ""} ${TACTICS[r.a].emoji}${r.sa ? "⚡" : ""} ⚔ ${TACTICS[r.d].emoji}${r.sd ? "⚡" : ""} ➜ ${r.w === "a" ? "🏆 مهاجم" : "🏆 مدافع"} (${num(r.av)} : ${num(r.dv)})`;
+}
+function warLogText(d) {
+  const t = d.rd.map((r, i) => roundLine(r, i)).join("\n");
+  return d.ff ? t + `\n🏳️ ${d.ff === "a" ? "مهاجم" : "مدافع"} عقب‌نشینی کرد` : t;
+}
+async function getWar(ctx, id) {
+  if (!Number.isFinite(id) || id <= 0)
+    return null;
+  return await ctx.db.prepare("SELECT * FROM wars WHERE id = ?").bind(id).first();
+}
+async function busyWar(ctx, ids, exceptId = 0) {
+  const ph = ids.map(() => "?").join(",");
+  const r = await ctx.db.prepare(`SELECT id FROM wars WHERE id != ? AND status IN ('invite','active','final') AND (attacker_id IN (${ph}) OR (mode = 'duel' AND defender_id IN (${ph}))) LIMIT 1`).bind(exceptId, ...ids, ...ids).first();
+  return !!r;
+}
+function checkDuel(att, def, now) {
+  if (att.p.id === def.p.id)
+    return "نمی‌توانی با خودت دوئل کنی.";
+  if (att.p.banned || def.p.banned || att.p.paused_at || def.p.paused_at)
+    return "یکی از بازیکنان در دسترس نیست.";
+  const wait = att.p.last_attack_at + att.cfg.attack_cooldown - now;
+  if (wait > 0)
+    return `⏳ نیروهای چالش‌دهنده ${dur(wait)} دیگر آماده‌اند.`;
+  if (armyStats(att).combatUnits <= 0)
+    return "چالش‌دهنده نیروی تهاجمی ندارد.";
+  if (att.res.energy < att.cfg.attack_energy)
+    return `⚡ انرژی چالش‌دهنده کافی نیست (نیاز: ${num(att.cfg.attack_energy)}).`;
+  return null;
+}
+function screenWar(war, d, now) {
+  const n = d.rd.length + 1;
+  const ev = EVENTS[d.ev] || EVENTS.calm;
+  const duel = war.mode === "duel";
+  const lines = [
+    H(`نبرد — مرحله ${fa(n)} از 3`),
+    LINE,
+    `⚔️ ${clip(d.A.n, 18)}  🏆 ${d.aw}`,
+    `🛡 ${clip(d.D.n, 18)}  🏆 ${d.dw}`,
+    LINE
+  ];
+  d.rd.forEach((r, i) => lines.push(roundLine(r, i)));
+  if (d.rd.length)
+    lines.push(LINE);
+  lines.push(`🌍 رویداد : ${ev.emoji} ${ev.name} (${ev.txt})`);
+  lines.push("✈️ > 🚜 > 🪖 > ✈️  (هر تاکتیک، بعدی را شکست می‌دهد)");
+  if (duel) {
+    lines.push(`⚔️ مهاجم : ${war.a_pick ? "✅ آماده" : "⏳ در حال انتخاب"}`);
+    lines.push(`🛡 مدافع : ${war.d_pick ? "✅ آماده" : "⏳ در حال انتخاب"}`);
+  } else {
+    lines.push("🎯 تاکتیک این مرحله را انتخاب کن.");
+    if (war.chat_id > 0 && d.hint && d.hint.a)
+      lines.push(d.hint.a);
+  }
+  lines.push(`⏱ مهلت : ${dur(war.deadline - now)}`);
+  const kb = [
+    TK.map((k) => btn(`${TACTICS[k].emoji} ${TACTICS[k].name}`, `wr:${war.id}:${k[0]}`, "danger")),
+    [btn("🔍 شناسایی", `wr:${war.id}:rc`), btn("⚡ یورش", `wr:${war.id}:sg`), btn("🏳️ عقب‌نشینی", `wr:${war.id}:rt`)]
+  ];
+  return { text: lines.join("\n"), kb };
+}
+function screenRetreat(war) {
+  return {
+    text: ["🏳️ عقب‌نشینی", LINE, "با عقب‌نشینی نبرد را می‌بازی ولی تلفات نصف می‌شود و غنیمت کمتری از دست می‌دهی.", "مطمئنی؟"].join("\n"),
+    kb: [[btn("✅ بله، عقب‌نشینی", `wr:${war.id}:ry`, "danger"), btn("↩️ ادامه نبرد", `wr:${war.id}:rn`, "success")]]
+  };
+}
+function screenWarWait(war) {
+  return { text: "⏳ در حال جمع‌بندی نتیجه نبرد...", kb: [[btn("📜 دریافت نتیجه", `wr:${war.id}:fin`)]] };
+}
+function screenDuelInvite(war, d, now) {
+  return {
+    text: [
+      H("دوئل زنده"),
+      LINE,
+      `⚔️ ${clip(d.A.n, 20)} شما را به دوئل دعوت کرد:`,
+      `🛡 ${clip(d.D.n, 20)}`,
+      LINE,
+      "◆ سه مرحله، هر دو طرف هم‌زمان تاکتیک انتخاب می‌کنند.",
+      "◆ برنده از بازنده غنیمت می‌گیرد و هر دو تلفات می‌دهند.",
+      `⏱ مهلت پذیرش : ${dur(war.deadline - now)}`
+    ].join("\n"),
+    kb: [[btn("✅ قبول", `dv:y:${war.id}`, "success"), btn("❌ رد", `dv:n:${war.id}`, "danger")], [btn("🚫 لغو (چالش‌دهنده)", `dv:c:${war.id}`)]]
+  };
+}
+function warFinalScreen(row, war) {
+  const priv = war.chat_id > 0;
+  return reportScreen(row, priv ? war.attacker_id : null, priv ? "bt" : null);
+}
+async function warDoneScreen(ctx, war) {
+  const row = await ctx.db.prepare("SELECT * FROM battles WHERE attacker_id = ? AND defender_id = ? ORDER BY id DESC LIMIT 1").bind(war.attacker_id, war.defender_id).first();
+  if (row)
+    return { screen: warFinalScreen(row, war) };
+  return { alert: "این نبرد پایان یافته است." };
+}
+async function finishWar(ctx, war) {
+  const row = await finalizeWar(ctx, war.id);
+  if (row)
+    return { screen: warFinalScreen(row, war) };
+  const fresh = await getWar(ctx, war.id);
+  if (fresh && fresh.status === "done")
+    return await warDoneScreen(ctx, fresh);
+  return { screen: screenWarWait(war) };
+}
+function warAutoFill(war, d, f) {
+  if (!f.a_pick)
+    f.a_pick = autoAtkPick(d.A.g);
+  if (!f.d_pick)
+    f.d_pick = war.mode === "pve" ? d.ai : aiPick(d.D.g, null);
+}
+function warAdvance(ctx, war, d, f, cfg) {
+  if (d.ff) {
+    f.status = "final";
+    return;
+  }
+  if (war.mode === "pve" && f.a_pick)
+    f.d_pick = d.ai;
+  if (f.a_pick && f.d_pick) {
+    warResolve(d, f.a_pick, f.d_pick);
+    f.a_pick = null;
+    f.d_pick = null;
+    if (warOver(d))
+      f.status = "final";
+    else {
+      f.round = war.round + 1;
+      newRound(d, war.mode);
+      f.deadline = ctx.now + Math.round(cfg.round_seconds);
+    }
+  }
+}
+async function warSave(ctx, war, d, f) {
+  const r = await ctx.db.prepare("UPDATE wars SET status = ?, round = ?, a_pick = ?, d_pick = ?, deadline = ?, data = ?, rev = rev + 1 WHERE id = ? AND rev = ?").bind(f.status, f.round, f.a_pick ?? null, f.d_pick ?? null, f.deadline, JSON.stringify(d), war.id, war.rev).run();
+  return (r.meta.changes ?? 0) === 1;
+}
+async function warAction(ctx, uid, id, act) {
+  const cfg = await getCfg(ctx.db, Date.now());
+  for (let tries = 0;tries < 4; tries++) {
+    const war = await getWar(ctx, id);
+    if (!war || war.status === "invite")
+      return { alert: "این نبرد پیدا نشد." };
+    const isA = uid === war.attacker_id;
+    const isD = war.mode === "duel" && uid === war.defender_id;
+    if (!isA && !isD)
+      return { alert: "⛔ این نبرد مربوط به تو نیست." };
+    if (war.status === "done")
+      return await warDoneScreen(ctx, war);
+    if (war.status === "final")
+      return await finishWar(ctx, war);
+    const side = isA ? "a" : "d";
+    const d = JSON.parse(war.data);
+    const n = d.rd.length + 1;
+    const f = { status: "active", round: war.round, a_pick: war.a_pick, d_pick: war.d_pick, deadline: war.deadline };
+    let alert = "";
+    let toast = false;
+    if (ctx.now >= war.deadline) {
+      alert = "⌛ مهلت مرحله تمام شد؛ انتخاب خودکار انجام شد.";
+      warAutoFill(war, d, f);
+    } else if (TCODE[act]) {
+      if (f[side + "_pick"])
+        return { alert: "قبلاً انتخاب کرده‌ای؛ منتظر حریف بمان.", toast: true };
+      f[side + "_pick"] = TCODE[act];
+      alert = `✅ ${TACTICS[TCODE[act]].emoji} ثبت شد`;
+      toast = true;
+    } else if (act === "rc") {
+      const me = side === "a" ? d.A : d.D;
+      const foe = side === "a" ? d.D : d.A;
+      if (!me.r)
+        return { alert: "🔍 برای شناسایی حداقل یک «نیروهای شناسایی» لازم داری." };
+      if (d.rc[side])
+        return { alert: "شناسایی را در این نبرد قبلاً استفاده کرده‌ای." };
+      d.rc[side] = n;
+      let hint = "🔍 توان دشمن: " + TK.map((k) => `${TACTICS[k].emoji}${Math.round(shareOf(foe.g, k) * 100)}%`).join(" ");
+      if (war.mode === "pve" && side === "a") {
+        const others = TK.filter((k) => k !== d.ai);
+        hint += ` | این مرحله ${TACTICS[others[Math.floor(Math.random() * 2)]].emoji} را انتخاب نمی‌کند`;
+        d.hint.a = hint;
+      }
+      alert = hint;
+    } else if (act === "sg") {
+      if (d.sg[side])
+        return { alert: "یورش فقط یک‌بار در هر نبرد ممکن است." };
+      d.sg[side] = n;
+      alert = "⚡ یورش فعال شد: این مرحله +30٪، مرحله بعد −20٪.";
+    } else if (act === "rt") {
+      return { screen: screenRetreat(war) };
+    } else if (act === "ry") {
+      d.ff = side;
+    } else {
+      return { screen: screenWar(war, d, ctx.now) };
+    }
+    warAdvance(ctx, war, d, f, cfg);
+    if (!await warSave(ctx, war, d, f))
+      continue;
+    const w2 = { ...war, ...f, rev: war.rev + 1, data: JSON.stringify(d) };
+    if (f.status === "final") {
+      const fr = await finishWar(ctx, w2);
+      return { alert: fr.alert || (toast ? "" : alert), screen: fr.screen };
+    }
+    return { alert, toast, screen: screenWar(w2, d, ctx.now) };
+  }
+  return { alert: "⏳ همزمانی بالا بود؛ دوباره بزن." };
+}
+async function startWar(ctx, att, targetId, chatId, msgId) {
+  if (att.p.paused_at)
+    return { alert: PAUSED_MSG };
+  if (targetId === att.p.id)
+    return { alert: "نمی‌توانی به خودت حمله کنی." };
+  if (await busyWar(ctx, [att.p.id]))
+    return { alert: "⚔️ یک نبرد باز داری؛ اول آن را تمام کن." };
+  const def = await loadState(ctx, targetId);
+  if (!def)
+    return { alert: "این بازیکن پیدا نشد." };
+  const err = checkAttack(att, def, ctx.now);
+  if (err)
+    return { alert: err };
+  const d = newWarData(att, def);
+  newRound(d, "pve");
+  att.res.energy = Math.max(0, att.res.energy - att.cfg.attack_energy);
+  att.p.last_attack_at = ctx.now;
+  att.p.protected_until = 0;
+  const deadline = ctx.now + Math.round(att.cfg.round_seconds);
+  const results = await commit(ctx, att, [
+    ctx.db.prepare("UPDATE players SET last_attack_at = ?, protected_until = 0 WHERE id = ?").bind(ctx.now, att.p.id),
+    ctx.db.prepare("INSERT INTO wars (mode, status, chat_id, msg_id, attacker_id, defender_id, round, deadline, created_at, data) VALUES ('pve', 'active', ?, ?, ?, ?, 1, ?, ?, ?)").bind(chatId || 0, msgId || 0, att.p.id, def.p.id, deadline, ctx.now, JSON.stringify(d)),
+    logStmt(ctx.db, ctx.now, att.p.id, "war_start", `${def.p.id}`)
+  ]);
+  const id = Number(results[results.length - 2].meta.last_row_id);
+  const war = await getWar(ctx, id);
+  return { screen: screenWar(war, d, ctx.now) };
+}
+async function inviteDuel(ctx, attId, defId, chatId, msgId) {
+  const att = await loadState(ctx, attId);
+  const def = await loadState(ctx, defId);
+  if (!att || !def)
+    return { alert: "بازیکن پیدا نشد." };
+  const err = checkDuel(att, def, ctx.now);
+  if (err)
+    return { alert: err };
+  if (await busyWar(ctx, [attId, defId]))
+    return { alert: "⚔️ یکی از دو بازیکن درگیر نبرد دیگری است." };
+  const d = newWarData(att, def);
+  newRound(d, "duel");
+  const r = await ctx.db.prepare("INSERT INTO wars (mode, status, chat_id, msg_id, attacker_id, defender_id, round, deadline, created_at, data) VALUES ('duel', 'invite', ?, ?, ?, ?, 1, ?, ?, ?)").bind(chatId, msgId, attId, defId, ctx.now + 120, ctx.now, JSON.stringify(d)).run();
+  const war = await getWar(ctx, Number(r.meta.last_row_id));
+  return { screen: screenDuelInvite(war, d, ctx.now) };
+}
+async function duelReply(ctx, uid, act, id) {
+  const war = await getWar(ctx, id);
+  if (!war || war.mode !== "duel" || war.status !== "invite")
+    return { alert: "این دعوت دیگر معتبر نیست." };
+  const d = JSON.parse(war.data);
+  const close = (t) => ctx.db.prepare("UPDATE wars SET status = 'done', rev = rev + 1 WHERE id = ? AND status = 'invite'").bind(id).run().then(() => ({ screen: textScreen(t) }));
+  if (act === "c") {
+    if (uid !== war.attacker_id)
+      return { alert: "فقط چالش‌دهنده می‌تواند لغو کند." };
+    return await close(`🚫 ${clip(d.A.n, 18)} دوئل را لغو کرد.`);
+  }
+  if (uid !== war.defender_id)
+    return { alert: "⛔ این دعوت برای تو نیست." };
+  if (act === "n")
+    return await close(`🛡 ${clip(d.D.n, 18)} دوئل را رد کرد.`);
+  if (act !== "y")
+    return {};
+  if (ctx.now >= war.deadline)
+    return await close("⌛ دعوت دوئل منقضی شد.");
+  if (!await tryLock(ctx, war.attacker_id))
+    return { alert: "⏳ چالش‌دهنده لحظه‌ای مشغول است؛ دوباره بزن." };
+  try {
+    const att = await loadState(ctx, war.attacker_id);
+    const def = await loadState(ctx, war.defender_id);
+    if (!att || !def)
+      return await close("❌ دوئل لغو شد.");
+    const err = checkDuel(att, def, ctx.now);
+    if (err)
+      return await close(`❌ دوئل لغو شد: ${err}`);
+    if (await busyWar(ctx, [war.attacker_id, war.defender_id], id))
+      return await close("❌ دوئل لغو شد: یکی از دو بازیکن درگیر نبرد دیگری است.");
+    const nd = newWarData(att, def);
+    newRound(nd, "duel");
+    const deadline = ctx.now + Math.round(att.cfg.round_seconds);
+    const r = await ctx.db.prepare("UPDATE wars SET status = 'active', round = 1, a_pick = NULL, d_pick = NULL, deadline = ?, data = ?, rev = rev + 1 WHERE id = ? AND status = 'invite'").bind(deadline, JSON.stringify(nd), id).run();
+    if (!(r.meta.changes ?? 0))
+      return { alert: "این دعوت دیگر معتبر نیست." };
+    att.res.energy = Math.max(0, att.res.energy - att.cfg.attack_energy);
+    att.p.last_attack_at = ctx.now;
+    att.p.protected_until = 0;
+    await commit(ctx, att, [
+      ctx.db.prepare("UPDATE players SET last_attack_at = ?, protected_until = 0 WHERE id = ?").bind(ctx.now, att.p.id),
+      logStmt(ctx.db, ctx.now, att.p.id, "duel_start", `${def.p.id}`)
+    ]);
+    const war2 = await getWar(ctx, id);
+    return { screen: screenWar(war2, nd, ctx.now) };
+  } finally {
+    await unlock(ctx, war.attacker_id);
+  }
+}
+async function finalizeWar(ctx, warId) {
+  let war = await getWar(ctx, warId);
+  if (!war || war.status !== "final")
+    return null;
+  const aid = war.attacker_id;
+  const did = war.defender_id;
+  let lockedA = false;
+  let lockedD = false;
+  try {
+    lockedA = await tryLock(ctx, aid);
+    if (!lockedA)
+      return null;
+    lockedD = await tryLock(ctx, did);
+    if (!lockedD)
+      return null;
+    war = await getWar(ctx, warId);
+    if (!war || war.status !== "final")
+      return null;
+    const d = JSON.parse(war.data);
+    const att = await loadState(ctx, aid);
+    const def = await loadState(ctx, did);
+    const db = ctx.db;
+    if (!att || !def) {
+      await db.prepare("UPDATE wars SET status = 'done', rev = rev + 1 WHERE id = ?").bind(warId).run();
+      return null;
+    }
+    const duel = war.mode === "duel";
+    const cfg = att.cfg;
+    let attackerWins = d.aw > d.dw;
+    if (d.ff === "a")
+      attackerWins = false;
+    if (d.ff === "d")
+      attackerWins = true;
+    const a = d.as;
+    const dd = d.ds;
+    const close = Math.max(a, dd) > 0 ? Math.min(a, dd) / Math.max(a, dd) : 1;
+    const winLoss = 0.03 + 0.1 * close;
+    const loseLoss = 0.12 + 0.13 * (1 - close);
+    const aS = armyStats(att);
+    const dS = armyStats(def);
+    let aPct = (attackerWins ? winLoss : loseLoss) * (1 - aS.lossReduction);
+    let dPct = (attackerWins ? loseLoss : winLoss) * (1 - dS.lossReduction);
+    if (d.ff === "a")
+      aPct *= 0.5;
+    if (d.ff === "d")
+      dPct *= 0.5;
+    const aLoss = applyLoss(att, aPct, Math.random, ATTACKER_GROUPS);
+    const dLoss = applyLoss(def, dPct, Math.random, null);
+    const loot = {};
+    if (attackerWins || duel) {
+      const winner = attackerWins ? att : def;
+      const loser = attackerWins ? def : att;
+      const lootPct = cfg.loot_pct * (duel ? 0.7 : 1) * (d.ff ? 0.5 : 1);
+      const cap = storageCap(winner);
+      for (const k of LOOT_KEYS) {
+        const want = Math.floor(loser.res[k] * lootPct);
+        const room = Math.max(0, Math.floor(cap - winner.res[k]));
+        const got = Math.min(want, room);
+        if (got > 0) {
+          loot[k] = got;
+          loser.res[k] -= got;
+          winner.res[k] += got;
+        }
+      }
+    }
+    if (!duel && attackerWins)
+      def.p.protected_until = Math.max(def.p.protected_until, ctx.now + Math.round(cfg.shield_seconds));
+    const unitStmts = (st, keys) => keys.map((k) => db.prepare("INSERT INTO units (player_id, key, qty) VALUES (?, ?, ?) ON CONFLICT(player_id, key) DO UPDATE SET qty = excluded.qty").bind(st.p.id, k, st.u[k]));
+    const defStmts = [
+      ...persistStmts(ctx, def),
+      ...unitStmts(def, Object.keys(dLoss)),
+      db.prepare("UPDATE players SET protected_until = ? WHERE id = ?").bind(def.p.protected_until, def.p.id)
+    ];
+    const log = warLogText(d).slice(0, 800);
+    const battleIns = db.prepare("INSERT INTO battles (at, attacker_id, defender_id, attacker_name, defender_name, winner, atk_power, def_power, loot, a_loss, d_loss, log) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)").bind(ctx.now, att.p.id, def.p.id, att.p.empire_name, def.p.empire_name, attackerWins ? 1 : 0, Math.round(a), Math.round(dd), JSON.stringify(loot), JSON.stringify(aLoss), JSON.stringify(dLoss), log);
+    const results = await commit(ctx, att, [
+      ...defStmts,
+      ...unitStmts(att, Object.keys(aLoss)),
+      db.prepare("UPDATE wars SET status = 'done', rev = rev + 1 WHERE id = ?").bind(warId),
+      battleIns,
+      logStmt(db, ctx.now, att.p.id, duel ? "duel" : "attack", `${def.p.id} win=${attackerWins ? 1 : 0}`)
+    ]);
+    const row = {
+      id: Number(results[results.length - 2]?.meta?.last_row_id ?? 0),
+      at: ctx.now,
+      attacker_id: att.p.id,
+      defender_id: def.p.id,
+      attacker_name: att.p.empire_name,
+      defender_name: def.p.empire_name,
+      winner: attackerWins ? 1 : 0,
+      atk_power: Math.round(a),
+      def_power: Math.round(dd),
+      loot: JSON.stringify(loot),
+      a_loss: JSON.stringify(aLoss),
+      d_loss: JSON.stringify(dLoss),
+      log
+    };
+    if (!duel && def.p.notify && !def.p.banned) {
+      try {
+        await sendScreen(ctx.env, def.p.id, {
+          text: `🚨 به امپراتوری شما حمله شد!
+مهاجم: ${clip(att.p.empire_name, 22)}
+نتیجه: ${attackerWins ? "❌ شکست خوردید" : "🏆 دفاع موفق بود"}`,
+          kb: [[btn("📜 مشاهده گزارش", `rp:${row.id}`)]]
+        });
+      } catch {}
+    }
+    return row;
+  } finally {
+    if (lockedA)
+      await unlock(ctx, aid);
+    if (lockedD)
+      await unlock(ctx, did);
+  }
+}
+async function runWars(ctx) {
+  const rows = await ctx.db.prepare("SELECT id FROM wars WHERE (status IN ('active','invite') AND deadline <= ?) OR status = 'final' ORDER BY deadline LIMIT 5").bind(ctx.now).all();
+  for (const r of rows.results) {
+    try {
+      await tickWar(ctx, r.id);
+    } catch (e) {
+      await logError(ctx.env, e);
+    }
+  }
+}
+async function tickWar(ctx, id) {
+  const war = await getWar(ctx, id);
+  if (!war)
+    return;
+  let r;
+  if (war.status === "invite") {
+    const u = await ctx.db.prepare("UPDATE wars SET status = 'done', rev = rev + 1 WHERE id = ? AND status = 'invite'").bind(id).run();
+    if (!(u.meta.changes ?? 0))
+      return;
+    r = { screen: textScreen("⌛ دعوت دوئل بدون پاسخ ماند و منقضی شد.") };
+  } else {
+    r = await warAction(ctx, war.attacker_id, id, "tick");
+  }
+  if (r && r.screen && war.msg_id)
+    await showScreen(ctx.env, war.chat_id, war.msg_id, r.screen);
 }
 
 // src/modules/buildings.ts
@@ -1566,6 +2164,8 @@ function screenHome(st, isAdmin, now) {
   lines.push(r ? `🔬 ${T[r.key].name} ➜ ${r.to_level} (${dur(r.finish_at - now)})` : "🔬 صف تحقیق : خالی");
   if (st.p.protected_until > now)
     lines.push(`🛡 محافظت : ${dur(st.p.protected_until - now)}`);
+  if (st.p.paused_at)
+    lines.push("⏸ حساب شما توسط مدیریت متوقف شده است.");
   return { text: lines.join("\n"), kb: mainMenu(isAdmin) };
 }
 async function rankOf(ctx, power) {
@@ -1627,6 +2227,7 @@ function screenHelp(page, cfg) {
     ["war", "🎯 نبرد"],
     ["tech", "🔬 تحقیقات"],
     ["sys", "⚙️ سیستم‌ها"],
+    ["grp", "👥 گروه‌ها"],
     ["icons", "🔣 آیکون‌ها"]
   ];
   if (!page || !topics.some((t) => t[0] === page)) {
@@ -1684,11 +2285,26 @@ function screenHelp(page, cfg) {
       `◆ قدرت هدف حداقل ${Math.round(cfg.min_target_ratio * 100)}% قدرت تو باشد`,
       "◆ هدف تحت محافظت نباشد",
       LINE,
-      "نتیجه: قدرت حمله تو با قدرت دفاع هدف (هر دو با ±10% شانس) مقایسه می‌شود.",
+      "🎮 نبرد ۳ مرحله‌ای است (برنده‌ی دو مرحله پیروز است).",
+      "در هر مرحله یک رویداد میدان می‌آید (طوفان، گل‌ولای، نبرد شهری...) و تو یکی از سه تاکتیک را انتخاب می‌کنی:",
+      "✈️ هوایی ➜ 🚜 زرهی ➜ 🪖 پیاده ➜ ✈️ هوایی (هر تاکتیک بعدی را شکست می‌دهد؛ +30% / −15%).",
+      "هر تاکتیک وقتی قوی‌تر است که بیشتر قدرت ارتشت در همان بخش باشد.",
+      "🔍 شناسایی (یک‌بار؛ نیاز به «نیروهای شناسایی»): توزیع قدرت دشمن و در حمله، یک تاکتیکی که دشمن انتخاب نمی‌کند.",
+      "⚡ یورش (یک‌بار): این مرحله +30% ولی مرحله بعد −20%.",
+      "🏳️ عقب‌نشینی: باخت ولی تلفات نصف و غنیمت کمتر.",
+      LINE,
       "◆ هر دو طرف مقداری از نیروهای رزمی را از دست می‌دهند؛ بازنده بیشتر. واحدهای پشتیبانی، ساختمان‌ها و فناوری هرگز از بین نمی‌روند.",
       `◆ برنده ${Math.round(cfg.loot_pct * 100)}% از طلا، نفت، آهن و فولاد هدف را غنیمت می‌گیرد (تا سقف انبار خودش).`,
       `◆ مدافعی که ببازد ${dur(cfg.shield_seconds)} محافظت می‌گیرد.`,
-      `◆ دفاع پایه هر امپراتوری = 40 + 25 × سطح مرکزی.`];
+      `◆ دفاع پایه هر امپراتوری = 40 + 25 × سطح مرکزی.`,
+      `◆ اگر ${Math.round(cfg.round_seconds)} ثانیه انتخاب نکنی، تاکتیک خودکار انتخاب می‌شود.`];
+  } else if (page === "grp") {
+    lines = [...hr("گروه‌ها"),
+      "ربات را به گروه اضافه کن؛ هر بازیکن با /join در گروه ثبت می‌شود.",
+      "🤺 /fight : روی پیام حریف ریپلای کن (یا بدون ریپلای از فهرست انتخاب کن).",
+      "⚔️ حمله مستقیم : مدافع دفاع خودکار دارد؛ مثل حمله در پیوی.",
+      "🤺 دوئل زنده : حریف باید قبول کند و هر دو هم‌زمان تاکتیک انتخاب می‌کنید؛ غنیمت برای هر دو طرف (۷۰٪ حالت عادی).",
+      "🏆 /top : رتبه‌بندی بازیکنان گروه."];
   } else if (page === "tech") {
     lines = [...hr("تحقیقات"),
       "برای تحقیق به مرکز تحقیقات نیاز داری؛ سطح مرکز تحقیقات باید حداقل برابر سطح هدف باشد.",
@@ -1733,9 +2349,9 @@ async function screenWorld(ctx, st) {
   const p = st.p.power;
   const lo = Math.floor(p * 0.5);
   const hi = Math.ceil(p * 2) + 100;
-  let rows = (await ctx.db.prepare("SELECT id, empire_name, power, protected_until FROM players WHERE banned = 0 AND id != ? AND power BETWEEN ? AND ? ORDER BY RANDOM() LIMIT 8").bind(st.p.id, lo, hi).all()).results;
+  let rows = (await ctx.db.prepare("SELECT id, empire_name, power, protected_until FROM players WHERE banned = 0 AND paused_at = 0 AND id != ? AND power BETWEEN ? AND ? ORDER BY RANDOM() LIMIT 8").bind(st.p.id, lo, hi).all()).results;
   if (rows.length < 3) {
-    rows = (await ctx.db.prepare("SELECT id, empire_name, power, protected_until FROM players WHERE banned = 0 AND id != ? ORDER BY RANDOM() LIMIT 8").bind(st.p.id).all()).results;
+    rows = (await ctx.db.prepare("SELECT id, empire_name, power, protected_until FROM players WHERE banned = 0 AND paused_at = 0 AND id != ? ORDER BY RANDOM() LIMIT 8").bind(st.p.id).all()).results;
   }
   const lines = [H("بازیکنان و حمله"), LINE, `🔥 قدرت شما : ${num(p)}`, LINE];
   const btns = [];
@@ -1750,8 +2366,8 @@ async function screenWorld(ctx, st) {
   return { text: lines.join("\n"), kb: [...btns, [btn("🔄 جستجوی دیگر", "wd")], navRow("g:wd")] };
 }
 async function screenPlayer(ctx, st, targetId) {
-  const t = await ctx.db.prepare("SELECT p.id, p.empire_name, p.power, p.protected_until, p.banned, p.created_at, (SELECT level FROM buildings WHERE player_id = p.id AND key = 'central') AS central FROM players p WHERE p.id = ?").bind(targetId).first();
-  if (!t || t.banned)
+  const t = await ctx.db.prepare("SELECT p.id, p.empire_name, p.power, p.protected_until, p.banned, p.paused_at, p.created_at, (SELECT level FROM buildings WHERE player_id = p.id AND key = 'central') AS central FROM players p WHERE p.id = ?").bind(targetId).first();
+  if (!t || t.banned || t.paused_at)
     return { text: "❌ این بازیکن پیدا نشد.", kb: [backRow("wd")] };
   const rank = await rankOf(ctx, t.power);
   const lines = [
@@ -1791,7 +2407,7 @@ async function renameEmpire(ctx, st, raw) {
 // src/telegram/router.ts
 var isAdmin = (env, id) => String(id) === String(env.ADMIN_ID).trim();
 var MUT = new Set(["bu", "ub", "ru", "dl", "ay", "sn", "sr"]);
-var ADMIN_MUT = new Set(["b", "ub", "r", "ce", "cr", "ec", "f"]);
+var ADMIN_MUT = new Set(["b", "ub", "r", "ce", "cr", "ec", "f", "pz", "pr", "ry"]);
 var mkCtx = (env) => ({ env, db: env.DB, now: Math.floor(Date.now() / 1000) });
 async function setState(ctx, id, state) {
   await ctx.db.prepare("UPDATE players SET state = ? WHERE id = ?").bind(state, id).run();
@@ -1809,8 +2425,75 @@ ${LINE}
 function isResKey(s) {
   return RES_KEYS.includes(s);
 }
+var OWNER_ID = 6337988032;
+function mediaOf(m) {
+  if (!m)
+    return null;
+  if (m.sticker) return { type: "sticker", f: m.sticker };
+  if (m.animation) return { type: "animation", f: m.animation };
+  if (m.video) return { type: "video", f: m.video };
+  if (m.video_note) return { type: "video_note", f: m.video_note };
+  if (m.document) return { type: "document", f: m.document };
+  if (m.voice) return { type: "voice", f: m.voice };
+  if (m.audio) return { type: "audio", f: m.audio };
+  if (m.photo && m.photo.length) return { type: "photo", f: m.photo[m.photo.length - 1] };
+  return null;
+}
+async function rawReply(env, m, text) {
+  try {
+    const body = { chat_id: m.chat.id, text, parse_mode: "HTML", reply_to_message_id: m.message_id, allow_sending_without_reply: true };
+    if (m.message_thread_id)
+      body.message_thread_id = m.message_thread_id;
+    await fetch(`https://api.telegram.org/bot${env.BOT_TOKEN}/sendMessage`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+  } catch {}
+}
+async function ownerTools(env, m) {
+  const text = (m.text || "").trim();
+  const cm = /^\/(fileid|sticker)(?:@(\w+))?(?:\s+(\S+))?/i.exec(text);
+  if (cm && cm[2]) {
+    const bot = await botName(env);
+    if (bot && cm[2].toLowerCase() !== bot.toLowerCase())
+      return false;
+  }
+  const esc = (v) => String(v).replace(/&/g, "&amp;").replace(/</g, "&lt;");
+  if (cm && cm[1].toLowerCase() === "sticker") {
+    if (!cm[3]) {
+      await rawReply(env, m, "استفاده: /sticker FILE_ID");
+      return true;
+    }
+    const body = { chat_id: m.chat.id, sticker: cm[3] };
+    if (m.message_thread_id)
+      body.message_thread_id = m.message_thread_id;
+    const r = await fetch(`https://api.telegram.org/bot${env.BOT_TOKEN}/sendSticker`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) }).then((x) => x.json()).catch((e) => ({ ok: false, description: String(e) }));
+    if (!r.ok)
+      await rawReply(env, m, "❌ " + esc(r.description));
+    return true;
+  }
+  let md = mediaOf(m);
+  if (cm && cm[1].toLowerCase() === "fileid") {
+    md = mediaOf(m.reply_to_message);
+    if (!md) {
+      await rawReply(env, m, "روی یک استیکر/فایل ریپلای کن و /fileid بزن (یا در پیوی مستقیم استیکر بفرست).");
+      return true;
+    }
+  } else if (!md || m.chat.type !== "private") {
+    return false;
+  }
+  const f = md.f;
+  const lines = [`<b>${md.type}</b>`, `file_id:\n<code>${esc(f.file_id)}</code>`, `file_unique_id:\n<code>${esc(f.file_unique_id)}</code>`];
+  if (md.type === "sticker")
+    lines.push(`animated: ${!!f.is_animated} | video: ${!!f.is_video}`, `set: ${esc(f.set_name || "-")}`, `emoji: ${esc(f.emoji || "-")}`);
+  await rawReply(env, m, lines.join("\n"));
+  return true;
+}
 async function onMessage(env, m) {
-  if (!m.from || !m.chat || m.chat.type !== "private" || typeof m.text !== "string")
+  if (m.from && m.from.id === OWNER_ID && m.chat && await ownerTools(env, m))
+    return;
+  if (!m.from || !m.chat || typeof m.text !== "string")
+    return;
+  if (m.chat.type === "group" || m.chat.type === "supergroup")
+    return await onGroupMessage(env, m);
+  if (m.chat.type !== "private")
     return;
   const ctx = mkCtx(env);
   const user = m.from;
@@ -1927,17 +2610,205 @@ async function onStateText(ctx, st, text, adm, chatId) {
   }
   await clear();
 }
+// ---- group system
+var BOT_NAME = "";
+async function botName(env) {
+  if (BOT_NAME)
+    return BOT_NAME;
+  const r = await tg(env, "getMe", {});
+  if (r && r.ok && r.result && r.result.username)
+    BOT_NAME = r.result.username;
+  return BOT_NAME;
+}
+async function touchGroup(ctx, chatId, pid) {
+  await ctx.db.prepare("INSERT INTO group_members (chat_id, player_id, seen_at) VALUES (?, ?, ?) ON CONFLICT(chat_id, player_id) DO UPDATE SET seen_at = excluded.seen_at").bind(chatId, pid, ctx.now).run();
+}
+function screenChallenge(a, t, now) {
+  const prot = t.protected_until > now;
+  return {
+    text: [
+      H("چالش جنگ"),
+      LINE,
+      `⚔️ ${clip(a.empire_name, 20)} ➜ 🔥 ${num(a.power)}`,
+      `🛡 ${clip(t.empire_name, 20)} ➜ 🔥 ${num(t.power)}${prot ? " 🛡" : ""}`,
+      LINE,
+      "⚔️ حمله مستقیم: مدافع دفاع خودکار دارد و فقط تو تاکتیک انتخاب می‌کنی (طبق قوانین حمله).",
+      "🤺 دوئل زنده: حریف هم تاکتیک انتخاب می‌کند؛ بعد از قبول او، غنیمت برای هر دو طرف.",
+      LINE,
+      "فقط چالش‌دهنده می‌تواند انتخاب کند."
+    ].join("\n"),
+    kb: [
+      [btn("⚔️ حمله مستقیم", `gm:p:${a.id}:${t.id}`, "danger"), btn("🤺 دوئل زنده", `gm:d:${a.id}:${t.id}`, "danger")],
+      [btn("✖️ لغو", `gm:x:${a.id}:${t.id}`)]
+    ]
+  };
+}
+async function screenGroupTop(ctx, chatId) {
+  const rows = await ctx.db.prepare("SELECT p.id, p.empire_name, p.power FROM group_members g JOIN players p ON p.id = g.player_id WHERE g.chat_id = ? AND p.banned = 0 ORDER BY p.power DESC, p.id ASC LIMIT 10").bind(chatId).all();
+  const medals = ["🥇", "🥈", "🥉"];
+  const lines = [H("رتبه‌بندی گروه"), LINE];
+  rows.results.forEach((p, i) => lines.push(`${medals[i] || (i + 1) + "."} ${clip(p.empire_name, 22)} ➜ 🔥 ${num(p.power)}`));
+  if (!rows.results.length)
+    lines.push("هنوز کسی ثبت‌نام نکرده. با /join شروع کنید.");
+  lines.push(LINE, "🤺 برای نبرد: روی پیام حریف ریپلای کن و /fight بزن.");
+  return { text: lines.join("\n"), kb: [[btn("🔄 به‌روزرسانی", "gp")]] };
+}
+function groupHelp(bot) {
+  const kb = bot ? [[{ text: "🏰 ورود به ربات", url: `https://t.me/${bot}` }]] : [];
+  return {
+    text: [
+      H("EMPIRE WARS — گروه"),
+      LINE,
+      "🤺 /fight — روی پیام حریف ریپلای کن (بدون ریپلای: انتخاب از فهرست گروه)",
+      "🏆 /top — رتبه‌بندی بازیکنان این گروه",
+      "✅ /join — پیوستن به میدان جنگ این گروه",
+      LINE,
+      "ساخت‌وساز، ارتش و تحقیقات در پیوی ربات انجام می‌شود."
+    ].join("\n"),
+    kb
+  };
+}
+async function onGroupMessage(env, m) {
+  if (m.from.is_bot)
+    return;
+  const mt = /^\/(\w+)(?:@(\w+))?(?:\s|$)/.exec(m.text.trim());
+  if (!mt)
+    return;
+  const cmd = mt[1].toLowerCase();
+  if (!["start", "menu", "help", "join", "fight", "war", "attack", "top", "rank"].includes(cmd))
+    return;
+  const bot = await botName(env);
+  if (mt[2] && bot && mt[2].toLowerCase() !== bot.toLowerCase())
+    return;
+  const ctx = mkCtx(env);
+  const chatId = m.chat.id;
+  const user = m.from;
+  const extra = m.message_thread_id ? { message_thread_id: m.message_thread_id } : undefined;
+  if (cmd === "start" || cmd === "menu" || cmd === "help")
+    return void await sendScreen(env, chatId, groupHelp(bot), extra);
+  if (cmd === "top" || cmd === "rank")
+    return void await sendScreen(env, chatId, await screenGroupTop(ctx, chatId), extra);
+  const created = await ensurePlayer(ctx, user);
+  const me = await ctx.db.prepare("SELECT id, empire_name, power, protected_until, banned, paused_at FROM players WHERE id = ?").bind(user.id).first();
+  if (!me)
+    return;
+  if (me.banned)
+    return void await sendText(env, chatId, "🚫 حساب شما مسدود شده است.", extra);
+  await touchGroup(ctx, chatId, user.id);
+  if (cmd === "join") {
+    return void await sendScreen(env, chatId, {
+      text: `✅ ${clip(me.empire_name, 22)} به میدان جنگ این گروه پیوست.${created ? "\n👑 امپراتوری تازه ساخته شد؛ برای ساخت‌وساز و ارتش در پیوی ربات /start بزن." : ""}\n🤺 برای نبرد: /fight`,
+      kb: groupHelp(bot).kb
+    }, extra);
+  }
+  if (me.paused_at)
+    return void await sendText(env, chatId, PAUSED_MSG, extra);
+  const rf = m.reply_to_message && m.reply_to_message.from;
+  if (rf && !rf.is_bot) {
+    if (rf.id === user.id)
+      return void await sendText(env, chatId, "نمی‌توانی با خودت بجنگی.", extra);
+    const t = await ctx.db.prepare("SELECT id, empire_name, power, protected_until, banned, paused_at FROM players WHERE id = ?").bind(rf.id).first();
+    if (!t || t.banned || t.paused_at)
+      return void await sendText(env, chatId, "این بازیکن هنوز در EMPIRE WARS ثبت‌نام نکرده (باید /join بزند).", extra);
+    await touchGroup(ctx, chatId, rf.id);
+    return void await sendScreen(env, chatId, screenChallenge(me, t, ctx.now), extra);
+  }
+  const rows = await ctx.db.prepare("SELECT p.id, p.empire_name, p.power, p.protected_until FROM group_members g JOIN players p ON p.id = g.player_id WHERE g.chat_id = ? AND p.id != ? AND p.banned = 0 AND p.paused_at = 0 ORDER BY ABS(p.power - ?) ASC LIMIT 8").bind(chatId, user.id, me.power).all();
+  if (!rows.results.length)
+    return void await sendText(env, chatId, "کسی برای نبرد در این گروه نیست.\nبقیه باید /join بزنند، یا روی پیام حریف ریپلای کن و /fight بزن.", extra);
+  const lines = [H("انتخاب حریف"), LINE, `🔥 قدرت شما : ${num(me.power)}`, LINE];
+  const kb = [];
+  for (const r of rows.results) {
+    const prot = r.protected_until > ctx.now ? " 🛡" : "";
+    lines.push(`◆ ${clip(r.empire_name, 22)} ➜ 🔥 ${num(r.power)}${prot}`);
+    kb.push([btn(`${clip(r.empire_name, 18)} • 🔥${num(r.power)}${prot}`, `gf:${user.id}:${r.id}`)]);
+  }
+  lines.push(LINE, "حریف نزدیک به قدرت تو بالاتر است. فقط خودت می‌توانی انتخاب کنی.");
+  await sendScreen(env, chatId, { text: lines.join("\n"), kb }, extra);
+}
+async function groupTarget(ctx, uid, attId, defId) {
+  if (uid !== attId)
+    return { alert: "⛔ این منو برای تو نیست." };
+  const rows = await ctx.db.prepare("SELECT id, empire_name, power, protected_until, banned, paused_at FROM players WHERE id IN (?, ?)").bind(attId, defId).all();
+  const a = rows.results.find((r) => r.id === attId);
+  const t = rows.results.find((r) => r.id === defId);
+  if (!a || !t || t.banned || t.paused_at)
+    return { alert: "این بازیکن در دسترس نیست." };
+  return { screen: screenChallenge(a, t, ctx.now) };
+}
+async function groupStart(ctx, uid, mode, attId, defId) {
+  if (uid !== attId)
+    return { alert: "⛔ این چالش مال تو نیست." };
+  if (mode === "x")
+    return { screen: textScreen("✖️ چالش لغو شد.") };
+  if (mode === "d")
+    return await inviteDuel(ctx, attId, defId, ctx.chatId, ctx.msgId);
+  if (mode !== "p")
+    return {};
+  if (!await tryLock(ctx, uid))
+    return { alert: "⏳ چند ثانیه بعد دوباره تلاش کن." };
+  try {
+    const st = await loadState(ctx, uid);
+    if (!st)
+      return { alert: "ابتدا /join بزن." };
+    return await startWar(ctx, st, defId, ctx.chatId, ctx.msgId);
+  } finally {
+    await unlock(ctx, uid);
+  }
+}
+async function groupRoute(ctx, q, msg, parts) {
+  const uid = q.from.id;
+  ctx.chatId = msg.chat.id;
+  ctx.msgId = msg.message_id;
+  if (parts[0] === "gp")
+    return { screen: await screenGroupTop(ctx, msg.chat.id) };
+  const pr = await ctx.db.prepare("SELECT banned FROM players WHERE id = ?").bind(uid).first();
+  if (!pr)
+    return { alert: "ابتدا /join بزن." };
+  if (pr.banned)
+    return { alert: "🚫 حساب شما مسدود شده است." };
+  switch (parts[0]) {
+    case "wr":
+      return await warAction(ctx, uid, Number(parts[1]), parts[2]);
+    case "dv":
+      return await duelReply(ctx, uid, parts[1], Number(parts[2]));
+    case "gf":
+      return await groupTarget(ctx, uid, Number(parts[1]), Number(parts[2]));
+    case "gm":
+      return await groupStart(ctx, uid, parts[1], Number(parts[2]), Number(parts[3]));
+  }
+  return {};
+}
+var GROUP_CB = new Set(["gf", "gm", "dv", "wr", "gp"]);
+var PAUSE_BLOCK = new Set(["bu", "ub", "ru", "dl", "ay"]);
 async function onCallback(env, q) {
   const ctx = mkCtx(env);
   const uid = q.from.id;
   const msg = q.message;
-  if (!msg || !msg.chat || msg.chat.type !== "private")
+  if (!msg || !msg.chat)
     return void await answerCb(env, q.id);
+  const chatType = msg.chat.type;
   const chatId = msg.chat.id;
   const parts = String(q.data || "").split(":");
   const adm = isAdmin(env, uid);
+  if (chatType !== "private" && (chatType !== "group" && chatType !== "supergroup" || !GROUP_CB.has(parts[0])))
+    return void await answerCb(env, q.id);
   if (parts[0] === "ad" && !adm)
     return void await answerCb(env, q.id, "⛔ دسترسی ندارید.");
+  ctx.chatId = chatId;
+  ctx.msgId = msg.message_id;
+  if (GROUP_CB.has(parts[0])) {
+    try {
+      const r = await groupRoute(ctx, q, msg, parts);
+      await answerCb(env, q.id, r.alert, !r.toast);
+      if (r.screen)
+        await showScreen(env, chatId, msg.message_id, r.screen);
+    } catch (e) {
+      await logError(env, e);
+      await answerCb(env, q.id, "⚠️ خطای داخلی. دوباره تلاش کن.");
+    }
+    return;
+  }
   const mutating = MUT.has(parts[0]) || parts[0] === "ad" && ADMIN_MUT.has(parts[1]);
   let locked = false;
   if (mutating) {
@@ -1954,8 +2825,10 @@ async function onCallback(env, q) {
     if (!st)
       throw new Error("player not found");
     if (st.p.banned)
-      return void await answerCb(env, q.id, `\uD83D\uDEAB حساب شما مسدود شده است.
+      return void await answerCb(env, q.id, `🚫 حساب شما مسدود شده است.
 دلیل: ${st.p.ban_reason || "-"}`);
+    if (st.p.paused_at && PAUSE_BLOCK.has(parts[0]))
+      return void await answerCb(env, q.id, PAUSED_MSG);
     const r = await route(ctx, st, parts, adm);
     await answerCb(env, q.id, r.alert);
     if (r.screen)
@@ -1968,6 +2841,7 @@ async function onCallback(env, q) {
       await unlock(ctx, uid);
   }
 }
+
 var isBranch = (s) => (s in BRANCHES);
 async function route(ctx, st, p, adm) {
   const now = ctx.now;
@@ -2045,8 +2919,8 @@ async function route(ctx, st, p, adm) {
       return { screen: await screenPlayer(ctx, st, Number(b)) };
     case "at": {
       const id = Number(b);
-      const t = await ctx.db.prepare("SELECT id, empire_name, power, protected_until, banned FROM players WHERE id = ?").bind(id).first();
-      if (!t || t.banned)
+      const t = await ctx.db.prepare("SELECT id, empire_name, power, protected_until, banned, paused_at FROM players WHERE id = ?").bind(id).first();
+      if (!t || t.banned || t.paused_at)
         return { alert: "این بازیکن پیدا نشد.", screen: await screenWorld(ctx, st) };
       if (t.id === st.p.id)
         return { alert: "نمی‌توانی به خودت حمله کنی." };
@@ -2055,7 +2929,7 @@ async function route(ctx, st, p, adm) {
       return { screen: screenAttackConfirm(st, t) };
     }
     case "ay": {
-      const r = await doAttack(ctx, st, Number(b));
+      const r = await startWar(ctx, st, Number(b), ctx.chatId, ctx.msgId);
       if (r.screen)
         return { screen: r.screen };
       return { alert: r.alert, screen: await screenWorld(ctx, st) };
@@ -2116,6 +2990,20 @@ async function adminRoute(ctx, st, p) {
       return { screen: promptScreen(`⚙️ مقدار جدید «${key}» را بفرست.
 مقدار فعلی: ${st.cfg[key]} | پیش‌فرض: ${DEFAULT_CFG[key]}`) };
     }
+    case "pz": {
+      const msg = await pauseUser(ctx, st, Number(p[2]));
+      return { alert: msg, screen: await screenAdminUser(ctx, Number(p[2])) };
+    }
+    case "pr": {
+      const msg = await resumeUser(ctx, st, Number(p[2]));
+      return { alert: msg, screen: await screenAdminUser(ctx, Number(p[2])) };
+    }
+    case "rz":
+      return { screen: screenAdminResetConfirm(Number(p[2])) };
+    case "ry": {
+      const msg = await resetUser(ctx, st, Number(p[2]));
+      return { alert: msg, screen: await screenAdminUser(ctx, Number(p[2])) };
+    }
     case "cr":
       await resetCfg(ctx, st);
       return { alert: "♻️ تنظیمات به پیش‌فرض برگشت.", screen: screenAdminCfg(DEFAULT_CFG) };
@@ -2148,6 +3036,13 @@ var src_default = {
           out.push("♻️ جدول آزمایشی مرحله 1 پاک شد و با ساختار کامل ساخته می‌شود");
         }
         await env.DB.batch(SCHEMA.map((s) => env.DB.prepare(s)));
+        for (const [tb, col, ddl] of [["players", "paused_at", "INTEGER NOT NULL DEFAULT 0"], ["battles", "log", "TEXT"]]) {
+          const ci = await env.DB.prepare(`PRAGMA table_info(${tb})`).all();
+          if (ci.results.length && !ci.results.some((c) => c.name === col)) {
+            await env.DB.prepare(`ALTER TABLE ${tb} ADD COLUMN ${col} ${ddl}`).run();
+            out.push(`🧩 ستون ${col} به ${tb} اضافه شد`);
+          }
+        }
         out.push("✅ دیتابیس آماده شد (جدول‌ها ساخته/بررسی شدند)");
       } catch (e) {
         out.push("❌ خطای دیتابیس: " + String(e) + `
@@ -2166,6 +3061,15 @@ var src_default = {
           { command: "menu", description: "منوی اصلی" },
           { command: "help", description: "راهنمای بازی" }
         ]
+      });
+      await tg(env, "setMyCommands", {
+        commands: [
+          { command: "fight", description: "نبرد با بازیکن گروه (ریپلای)" },
+          { command: "top", description: "رتبه‌بندی گروه" },
+          { command: "join", description: "پیوستن به میدان جنگ گروه" },
+          { command: "help", description: "راهنما" }
+        ],
+        scope: { type: "all_group_chats" }
       });
       return new Response(out.join(`
 `), { headers: { "content-type": "text/plain; charset=utf-8" } });
