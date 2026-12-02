@@ -1029,7 +1029,7 @@ async function screenAdminUser(ctx, id) {
     text: lines.join(`
 `),
     kb: [
-      [t.p.paused_at ? btn("▶️ ادامه فعالیت کاربر", `ad:pr:${id}`, "success") : btn("⏸ مکث کاربر", `ad:pz:${id}`, "danger"), btn("🔄 ریست پلیر", `ad:rz:${id}`, "danger")],
+      [btn("⏫ مکس کاربر", `ad:mx:${id}`, "success"), btn("🔄 ریست پلیر", `ad:rz:${id}`, "danger")],
       [t.p.banned ? btn("✅ رفع مسدودی", `ad:ub:${id}`) : btn("\uD83D\uDEAB مسدود کردن", `ad:b:${id}`)],
       [btn("\uD83D\uDCB0 مدیریت منابع", `ad:rm:${id}`)],
       [btn("\uD83D\uDD04 به‌روزرسانی", `ad:u:${id}`), btn("\uD83D\uDC65 فهرست", "ad:p:0")],
@@ -1186,6 +1186,32 @@ async function resetUser(ctx, admin, id) {
     stmts.push(db.prepare("UPDATE players SET paused_at = 0, state = NULL, last_attack_at = 0, protected_until = ? WHERE id = ?").bind(ctx.now + Math.round(cfg.protect_hours * 3600), id), db.prepare("UPDATE wars SET status = 'done', rev = rev + 1 WHERE status IN ('invite','active','final') AND (attacker_id = ? OR defender_id = ?)").bind(id, id), logStmt(db, ctx.now, admin.p.id, "admin_reset", String(id)));
     await commit(ctx, t, stmts);
     return "🔄 بازیکن ریست شد (طلا حفظ شد).";
+  } finally {
+    await unlock(ctx, id);
+  }
+}
+async function maxUser(ctx, admin, id) {
+  if (!await tryLock(ctx, id))
+    return "⏳ بازیکن مشغول است؛ چند ثانیه بعد دوباره تلاش کن.";
+  try {
+    const t = await loadState(ctx, id);
+    if (!t)
+      return "بازیکن پیدا نشد.";
+    const db = ctx.db;
+    t.finished = [];
+    t.q = [];
+    const stmts = [db.prepare("DELETE FROM queue WHERE player_id = ?").bind(id)];
+    for (const d of BUILDINGS) {
+      t.b[d.key] = d.maxLevel;
+      stmts.push(db.prepare("INSERT INTO buildings (player_id, key, level) VALUES (?, ?, ?) ON CONFLICT(player_id, key) DO UPDATE SET level = excluded.level").bind(id, d.key, d.maxLevel));
+    }
+    for (const d of TECHS) {
+      t.t[d.key] = d.max;
+      stmts.push(db.prepare("INSERT INTO techs (player_id, key, level) VALUES (?, ?, ?) ON CONFLICT(player_id, key) DO UPDATE SET level = excluded.level").bind(id, d.key, d.max));
+    }
+    stmts.push(logStmt(db, ctx.now, admin.p.id, "admin_max", String(id)));
+    await commit(ctx, t, stmts);
+    return "⏫ همه ساختمان‌ها و فناوری‌ها به سطح نهایی رسید.";
   } finally {
     await unlock(ctx, id);
   }
@@ -2407,7 +2433,7 @@ async function renameEmpire(ctx, st, raw) {
 // src/telegram/router.ts
 var isAdmin = (env, id) => String(id) === String(env.ADMIN_ID).trim();
 var MUT = new Set(["bu", "ub", "ru", "dl", "ay", "sn", "sr"]);
-var ADMIN_MUT = new Set(["b", "ub", "r", "ce", "cr", "ec", "f", "pz", "pr", "ry"]);
+var ADMIN_MUT = new Set(["b", "ub", "r", "ce", "cr", "ec", "f", "pz", "pr", "ry", "mx"]);
 var mkCtx = (env) => ({ env, db: env.DB, now: Math.floor(Date.now() / 1000) });
 async function setState(ctx, id, state) {
   await ctx.db.prepare("UPDATE players SET state = ? WHERE id = ?").bind(state, id).run();
@@ -2996,6 +3022,10 @@ async function adminRoute(ctx, st, p) {
     }
     case "pr": {
       const msg = await resumeUser(ctx, st, Number(p[2]));
+      return { alert: msg, screen: await screenAdminUser(ctx, Number(p[2])) };
+    }
+    case "mx": {
+      const msg = await maxUser(ctx, st, Number(p[2]));
       return { alert: msg, screen: await screenAdminUser(ctx, Number(p[2])) };
     }
     case "rz":
