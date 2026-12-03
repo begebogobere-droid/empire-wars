@@ -1,3 +1,4 @@
+// src/db/schema.ts
 var SCHEMA = [
   `CREATE TABLE IF NOT EXISTS players (
     id INTEGER PRIMARY KEY,
@@ -2472,8 +2473,73 @@ async function rawReply(env, m, text) {
     await fetch(`https://api.telegram.org/bot${env.BOT_TOKEN}/sendMessage`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
   } catch {}
 }
+async function tgRaw(env, method, body) {
+  try {
+    const r = await fetch(`https://api.telegram.org/bot${env.BOT_TOKEN}/${method}`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+    return await r.json();
+  } catch (e) {
+    return { ok: false, description: String(e) };
+  }
+}
+async function kvGet(env, k) {
+  await env.DB.prepare("CREATE TABLE IF NOT EXISTS kv (key TEXT PRIMARY KEY, value TEXT)").run();
+  const r = await env.DB.prepare("SELECT value FROM kv WHERE key = ?").bind(k).first();
+  return r ? r.value : null;
+}
+async function kvSet(env, k, v) {
+  await env.DB.prepare("CREATE TABLE IF NOT EXISTS kv (key TEXT PRIMARY KEY, value TEXT)").run();
+  if (v === null)
+    await env.DB.prepare("DELETE FROM kv WHERE key = ?").bind(k).run();
+  else
+    await env.DB.prepare("INSERT INTO kv (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value").bind(k, v).run();
+}
 async function ownerTools(env, m) {
   const text = (m.text || "").trim();
+  const pm = /^\/(newpack|usepack|endpack)(?:@(\w+))?(?:\s+(\S+))?(?:\s+([\s\S]+))?$/i.exec(text);
+  if (pm) {
+    const bot = await botName(env);
+    if (pm[2] && bot && pm[2].toLowerCase() !== bot.toLowerCase())
+      return false;
+    const cmd = pm[1].toLowerCase();
+    if (cmd === "endpack") {
+      const old = await kvGet(env, "pack");
+      await kvSet(env, "pack", null);
+      await rawReply(env, m, old ? `🛑 حالت پک بسته شد.\nhttps://t.me/addstickers/${JSON.parse(old).name}` : "پک فعالی نبود.");
+      return true;
+    }
+    let name = pm[3] || "";
+    if (!/^[a-zA-Z][a-zA-Z0-9_]*$/.test(name) || name.includes("__")) {
+      await rawReply(env, m, `استفاده: /${cmd} نام_انگلیسی${cmd === "newpack" ? " عنوان پک" : ""}\n(حروف انگلیسی/عدد/_ ؛ با حرف شروع شود)`);
+      return true;
+    }
+    const suffix = `_by_${bot}`;
+    if (!name.toLowerCase().endsWith(suffix.toLowerCase()))
+      name += suffix;
+    const title = (pm[4] || pm[3]).slice(0, 64);
+    await kvSet(env, "pack", JSON.stringify({ name, title, created: cmd === "usepack" }));
+    await rawReply(env, m, cmd === "newpack" ? `✅ پک «${title}» آماده است. حالا استیکرها را همین‌جا بفرست؛ اولین استیکر پک را می‌سازد و بقیه اضافه می‌شوند.\nپایان: /endpack` : `✅ به پک ${name} اضافه می‌کنم. استیکرها را بفرست.\nپایان: /endpack`);
+    return true;
+  }
+  if (m.sticker && m.chat.type === "private") {
+    const raw = await kvGet(env, "pack");
+    if (raw) {
+      const pk = JSON.parse(raw);
+      const st = m.sticker;
+      const item = { sticker: st.file_id, format: st.is_video ? "video" : st.is_animated ? "animated" : "static", emoji_list: [st.emoji || "🔥"] };
+      let r;
+      if (!pk.created) {
+        r = await tgRaw(env, "createNewStickerSet", { user_id: OWNER_ID, name: pk.name, title: pk.title, stickers: [item] });
+        if (r.ok) {
+          pk.created = true;
+          await kvSet(env, "pack", JSON.stringify(pk));
+        }
+      } else {
+        r = await tgRaw(env, "addStickerToSet", { user_id: OWNER_ID, name: pk.name, sticker: item });
+      }
+      await rawReply(env, m, r.ok ? `✅ اضافه شد (${item.format})\nhttps://t.me/addstickers/${pk.name}` : "❌ " + String(r.description).replace(/&/g, "&amp;").replace(/</g, "&lt;"));
+      return true;
+    }
+  }
   const cm = /^\/(fileid|sticker)(?:@(\w+))?(?:\s+(\S+))?/i.exec(text);
   if (cm && cm[2]) {
     const bot = await botName(env);
